@@ -4,12 +4,12 @@ scheme_sahayak_chat.py
 Standalone chat bot for Indian government schemes.
 
 Requirements:
-    pip install pyspark pandas numpy scikit-learn groq gradio
+    pip install pandas numpy sentence-transformers faiss-cpu groq gradio
 
 Assumptions:
-    - Delta tables exist at:
-        workspace.default.gov_schemes
-        workspace.default.gov_schemes_categories
+    - Local Parquet files exist at:
+        data/gov_schemes.parquet
+        data/gov_schemes_categories.parquet
     - GROQ_API_KEY is set as environment variable, or pasted in this file.
 
 Usage:
@@ -24,8 +24,6 @@ import re
 import argparse
 import numpy as np
 import pandas as pd
-from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.metrics.pairwise import cosine_similarity
 
 # Local parquet loading and FAISS search
 
@@ -33,10 +31,9 @@ from sklearn.metrics.pairwise import cosine_similarity
 # ───────────────────────────────────────────────────────────────────────────
 #  Configuration
 # ───────────────────────────────────────────────────────────────────────────
-SCHEMES_TABLE    = "workspace.default.gov_schemes"
-CATEGORIES_TABLE = "workspace.default.gov_schemes_categories"
-
 GROQ_MODEL       = "llama-3.3-70b-versatile"
+EMBED_MODEL      = os.environ.get("SCHEME_EMBED_MODEL", "BAAI/bge-small-en-v1.5")
+EMBED_LOCAL_ONLY = os.environ.get("SCHEME_EMBED_LOCAL_ONLY", "").lower() in {"1", "true", "yes"}
 
 # ───────────────────────────────────────────────────────────────────────────
 #  Prompts (matched to scheme_sahayak.py)
@@ -101,7 +98,7 @@ Return ONLY valid JSON (no markdown):
 """
 
 # ───────────────────────────────────────────────────────────────────────────
-#  Load data and build TF‑IDF engine
+#  Load data and build FAISS engine
 # ───────────────────────────────────────────────────────────────────────────
 _global_df_schemes = None
 
@@ -130,11 +127,13 @@ def load_data(spark=None):
 
 def build_search_engine(df_schemes):
     """Create FAISS index from embed_text for fast retrieval."""
+    global _global_df_schemes
+    _global_df_schemes = df_schemes
     print("🔧 Building FAISS index on embed_text...")
     from sentence_transformers import SentenceTransformer
     import faiss
     
-    embedder = SentenceTransformer("BAAI/bge-small-en-v1.5")
+    embedder = SentenceTransformer(EMBED_MODEL, local_files_only=EMBED_LOCAL_ONLY)
     print(f"⏳ Embedding {len(df_schemes)} schemes…")
     scheme_texts = df_schemes["embed_text"].tolist()
     scheme_embs  = embedder.encode(
@@ -150,14 +149,14 @@ def build_search_engine(df_schemes):
     print(f"   FAISS index ready. Dimension: {dim}")
     return embedder, index
 
-def tfidf_search(query, vectorizer, tfidf_matrix, k=15):
+def faiss_search(query, embedder, faiss_index, k=15):
     """Return top-k schemes ranked by cosine similarity to the query using FAISS."""
     global _global_df_schemes
     dfs = _global_df_schemes if _global_df_schemes is not None else df_schemes
-    q_emb = vectorizer.encode(
+    q_emb = embedder.encode(
         [query.strip()], normalize_embeddings=True, convert_to_numpy=True
     ).astype(np.float32)
-    scores, indices = tfidf_matrix.search(q_emb, k)
+    scores, indices = faiss_index.search(q_emb, k)
     results = []
     for score, idx in zip(scores[0], indices[0]):
         if idx >= 0:
@@ -170,11 +169,11 @@ def tfidf_search(query, vectorizer, tfidf_matrix, k=15):
 #  Chat bot class
 # ───────────────────────────────────────────────────────────────────────────
 class SchemeChatBot:
-    def __init__(self, df_schemes, df_categories, vectorizer, tfidf_matrix, api_key=None):
+    def __init__(self, df_schemes, df_categories, embedder, faiss_index, api_key=None):
         self.df_schemes = df_schemes
         self.df_categories = df_categories
-        self.vectorizer = vectorizer
-        self.tfidf_matrix = tfidf_matrix
+        self.embedder = embedder
+        self.faiss_index = faiss_index
 
         from groq import Groq
         self.groq = Groq(api_key=api_key) if api_key else Groq()
@@ -215,7 +214,7 @@ class SchemeChatBot:
         if not hits.empty:
             schemes = hits.head(3).to_dict(orient="records")
         else:
-            schemes = tfidf_search(name, self.vectorizer, self.tfidf_matrix, k=3)
+            schemes = faiss_search(name, self.embedder, self.faiss_index, k=3)
         return {"mode": "A_name_lookup", "schemes": schemes}
 
     def _mode_b(self, router, query):
@@ -230,7 +229,7 @@ class SchemeChatBot:
             matched_cats = self.df_categories["category_name"].head(2).tolist()
 
         # FAISS search on all schemes
-        all_hits = tfidf_search(query, self.vectorizer, self.tfidf_matrix, k=30)
+        all_hits = faiss_search(query, self.embedder, self.faiss_index, k=30)
         cat_hits = [h for h in all_hits if h.get("category") in matched_cats]
         schemes = cat_hits[:5] if len(cat_hits) >= 3 else all_hits[:5]
 
@@ -249,7 +248,7 @@ class SchemeChatBot:
         seen_ids = set()
         candidates = []
         for concept in concepts[:4]:
-            for hit in tfidf_search(concept, self.vectorizer, self.tfidf_matrix, k=5):
+            for hit in faiss_search(concept, self.embedder, self.faiss_index, k=5):
                 if hit["scheme_id"] not in seen_ids:
                     seen_ids.add(hit["scheme_id"])
                     candidates.append(hit)
@@ -379,12 +378,10 @@ if __name__ == "__main__":
         print("   Set it before running: export GROQ_API_KEY='gsk_...'")
         sys.exit(1)
 
-    # Start Spark
-    spark = init_spark()
-    df_schemes, df_categories = load_data(spark)
-    vectorizer, tfidf_matrix = build_search_engine(df_schemes)
+    df_schemes, df_categories = load_data()
+    embedder, faiss_index = build_search_engine(df_schemes)
 
-    bot = SchemeChatBot(df_schemes, df_categories, vectorizer, tfidf_matrix, api_key=api_key)
+    bot = SchemeChatBot(df_schemes, df_categories, embedder, faiss_index, api_key=api_key)
 
     if args.gradio:
         print("🚀 Starting Gradio web interface...")

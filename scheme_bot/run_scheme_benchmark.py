@@ -1,13 +1,13 @@
-# Databricks notebook source
+# Local benchmark script
 # MAGIC %md
 # MAGIC # Scheme Sahayak — Benchmark Evaluation
 # MAGIC
 # MAGIC Evaluates your RAG pipeline across 3 dimensions:
-# MAGIC 1. **Retrieval** – TF‑IDF recall & MRR
+# MAGIC 1. **Retrieval** – FAISS recall & MRR
 # MAGIC 2. **Mode‑routing** accuracy (A / B / C)
 # MAGIC 3. **Eligibility verdict** quality (Mode C)
 # MAGIC
-# MAGIC Uses a lightweight TF‑IDF + Groq agent – no FAISS, no Sentence‑Transformer downloads.
+# MAGIC Uses a local FAISS + Groq agent over Parquet scheme data.
 # MAGIC Requires `scheme_benchmark_questions.json` with ground‑truth labels.
 
 # COMMAND ----------
@@ -38,8 +38,20 @@ import re
 # ----- CONFIG -----
 os.environ["GROQ_API_KEY"] = os.environ.get("GROQ_API_KEY", "")   # set via environment
 
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+REPO_DIR = os.path.dirname(BASE_DIR)
+DATA_DIR = os.environ.get("LEGAL_BOT_DATA_DIR", os.path.join(REPO_DIR, "data"))
+EMBED_MODEL = os.environ.get("SCHEME_EMBED_MODEL", "BAAI/bge-small-en-v1.5")
+EMBED_LOCAL_ONLY = os.environ.get("SCHEME_EMBED_LOCAL_ONLY", "").lower() in {"1", "true", "yes"}
+
 # Path to benchmark questions
-BENCHMARK_JSON = "scheme_benchmark_questions.json"   # adjust if needed
+BENCHMARK_JSON = os.path.join(BASE_DIR, "scheme_benchmark_questions.json")
+
+try:
+    display
+except NameError:
+    def display(obj):
+        print(obj.to_string(index=False) if hasattr(obj, "to_string") else obj)
 
 RUN_ID = datetime.now().strftime("%Y%m%d_%H%M%S")
 print(f"Run ID: {RUN_ID}")
@@ -48,29 +60,19 @@ print(f"Run ID: {RUN_ID}")
 
 # MAGIC %md
 # MAGIC ---
-# MAGIC ## Cell 3 — Load tables + build TF‑IDF + QuickSchemeBot
+# MAGIC ## Cell 3 — Load local Parquet + build FAISS + QuickSchemeBot
 
 # COMMAND ----------
 
-from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.metrics.pairwise import cosine_similarity
 from groq import Groq
 
-# Load tables
-import os
-if 'spark' in globals() or 'spark' in locals():
-    print("📖 Loading schemes from Spark table…")
-    df_schemes = spark.table(SCHEMES_TABLE).toPandas()
-    print("📖 Loading categories from Spark table…")
-    df_categories = spark.table(CATEGORIES_TABLE).toPandas()
-else:
-    data_dir = "data"
-    schemes_path = os.path.join(data_dir, "gov_schemes.parquet")
-    categories_path = os.path.join(data_dir, "gov_schemes_categories.parquet")
-    print(f"📖 Loading local schemes from {schemes_path}…")
-    df_schemes = pd.read_parquet(schemes_path)
-    print(f"📖 Loading local categories from {categories_path}…")
-    df_categories = pd.read_parquet(categories_path)
+# Load local Parquet tables
+schemes_path = os.path.join(DATA_DIR, "gov_schemes.parquet")
+categories_path = os.path.join(DATA_DIR, "gov_schemes_categories.parquet")
+print(f"Loading local schemes from {schemes_path}...")
+df_schemes = pd.read_parquet(schemes_path)
+print(f"Loading local categories from {categories_path}...")
+df_categories = pd.read_parquet(categories_path)
 
 df_schemes = df_schemes[df_schemes["embed_text"].str.len() >= 50].reset_index(drop=True)
 print(f"✅ {len(df_schemes)} schemes, {len(df_categories)} categories loaded.\n")
@@ -80,10 +82,10 @@ from sentence_transformers import SentenceTransformer
 import faiss
 
 print("🔧 Building FAISS index on embed_text...")
-vectorizer = SentenceTransformer("BAAI/bge-small-en-v1.5")
+embedder = SentenceTransformer(EMBED_MODEL, local_files_only=EMBED_LOCAL_ONLY)
 print(f"⏳ Embedding {len(df_schemes)} schemes…")
 scheme_texts = df_schemes["embed_text"].tolist()
-scheme_embs  = vectorizer.encode(
+scheme_embs  = embedder.encode(
     scheme_texts,
     batch_size=64,
     show_progress_bar=False,
@@ -91,16 +93,16 @@ scheme_embs  = vectorizer.encode(
     convert_to_numpy=True,
 ).astype(np.float32)
 dim = scheme_embs.shape[1]
-tfidf_matrix = faiss.IndexFlatIP(dim)
-tfidf_matrix.add(scheme_embs)
+faiss_index = faiss.IndexFlatIP(dim)
+faiss_index.add(scheme_embs)
 print(f"   FAISS index ready. Dimension: {dim}")
 
-def tfidf_search(query: str, k: int = 15) -> list[dict]:
+def faiss_search(query: str, k: int = 15) -> list[dict]:
     """Return top‑k schemes by cosine similarity."""
-    q_emb = vectorizer.encode(
+    q_emb = embedder.encode(
         [query.strip()], normalize_embeddings=True, convert_to_numpy=True
     ).astype(np.float32)
-    scores, indices = tfidf_matrix.search(q_emb, k)
+    scores, indices = faiss_index.search(q_emb, k)
     results = []
     for score, idx in zip(scores[0], indices[0]):
         if idx >= 0:
@@ -192,7 +194,7 @@ class QuickSchemeBot:
 
     def _semantic_search(self, query, k=15):
         """Adapter so benchmark retrieval works."""
-        return tfidf_search(query, k=k)
+        return faiss_search(query, k=k)
 
     def handle_query(self, query, history=None):
         router = self._llm_json(ROUTER_SYSTEM_PROMPT, query, history=history, max_tokens=120)
@@ -205,7 +207,7 @@ class QuickSchemeBot:
                 self.df_schemes["scheme_name"].str.lower().str.contains(name.lower(), na=False, regex=False)
             ]
             if hits.empty:
-                hits = tfidf_search(name, k=3)
+                hits = faiss_search(name, k=3)
             else:
                 hits = hits.head(3).to_dict(orient="records")
             return {"mode": "A_name_lookup", "router": router,
@@ -223,7 +225,7 @@ class QuickSchemeBot:
             if len(filtered) < 3:
                 filtered = self.df_schemes
             # FAISS search on all schemes
-            all_hits = tfidf_search(query, k=30)
+            all_hits = faiss_search(query, k=30)
             cat_hits = [h for h in all_hits if h.get("category") in matched_cats]
             results = cat_hits[:5] if len(cat_hits) >= 3 else all_hits[:5]
             return {"mode": "B_category_search", "router": router,
@@ -238,7 +240,7 @@ class QuickSchemeBot:
             candidates = []
             seen = set()
             for concept in concepts[:4]:
-                for hit in tfidf_search(concept, k=5):
+                for hit in faiss_search(concept, k=5):
                     if hit["scheme_id"] not in seen:
                         seen.add(hit["scheme_id"])
                         candidates.append(hit)
@@ -280,7 +282,7 @@ print("✅ QuickSchemeBot defined.")
 # COMMAND ----------
 
 bot = QuickSchemeBot(df_schemes, df_categories)
-print("✅ QuickSchemeBot ready (TF‑IDF + Groq)")
+print("QuickSchemeBot ready (FAISS + Groq)")
 
 # Build a name‑to‑id lookup for eligibility matching
 name_to_id = dict(zip(bot.df_schemes["scheme_name"], bot.df_schemes["scheme_id"]))
@@ -679,20 +681,16 @@ summary_df = pd.DataFrame(summary)
 summary_df["run_id"] = RUN_ID
 display(summary_df)
 
-# Optionally write to Delta or local CSV
+# Write benchmark summary to local CSV
 try:
-    if 'spark' in globals() or 'spark' in locals():
-        spark.createDataFrame(summary_df).write.mode("append").saveAsTable("workspace.default.benchmark_summary_scheme")
-        print("Saved to workspace.default.benchmark_summary_scheme")
+    summary_path = os.path.join(DATA_DIR, "benchmark_summary_scheme.csv")
+    if os.path.exists(summary_path):
+        summary_df.to_csv(summary_path, mode='a', header=False, index=False)
     else:
-        summary_path = "data/benchmark_summary_scheme.csv"
-        if os.path.exists(summary_path):
-            summary_df.to_csv(summary_path, mode='a', header=False, index=False)
-        else:
-            summary_df.to_csv(summary_path, index=False)
-        print(f"Saved to local file {summary_path}")
+        summary_df.to_csv(summary_path, index=False)
+    print(f"Saved to local file {summary_path}")
 except Exception as e:
-    print(f"Delta save failed (non‑fatal): {e}")
+    print(f"Local summary save failed (non-fatal): {e}")
 
 # COMMAND ----------
 

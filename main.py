@@ -424,10 +424,10 @@ def _init_scheme_bot() -> bool:
         from scheme_sahayak_chat import SchemeChatBot, load_data, build_search_engine
 
         df_schemes, df_categories = load_data()
-        vectorizer, tfidf_matrix = build_search_engine(df_schemes)
+        embedder, faiss_index = build_search_engine(df_schemes)
 
         _scheme_bot = SchemeChatBot(
-            df_schemes, df_categories, vectorizer, tfidf_matrix,
+            df_schemes, df_categories, embedder, faiss_index,
             api_key=GROQ_API_KEY,
         )
         SCHEME_BOT_AVAILABLE = True
@@ -494,14 +494,11 @@ def _format_scheme_result(result: dict) -> str:
 
 def run_scheme_agent(query: str, history: list[dict]) -> dict:
     def _to_scheme_history(h):
-        pairs, i = [], 0
-        while i + 1 < len(h):
-            if h[i]["role"] == "user" and h[i+1]["role"] == "assistant":
-                pairs.append([h[i]["content"], h[i+1]["content"]])
-                i += 2
-            else:
-                i += 1
-        return pairs
+        return [
+            {"role": msg["role"], "content": msg["content"]}
+            for msg in h
+            if msg.get("role") in {"user", "assistant"} and msg.get("content")
+        ]
 
     if _init_scheme_bot():
         try:

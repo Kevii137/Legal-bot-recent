@@ -4,13 +4,12 @@ scheme_sahayak.py
 Scheme Sahayak — Government Scheme Eligibility Agent.
 
 Mirrors the ipc_bns_comparator.py framework exactly:
-  - Delta tables in Unity Catalog for persistence
-  - FAISS in-memory semantic index (built from Delta each session)
+  - Local Parquet files for persistence
+  - FAISS in-memory semantic index (built from Parquet each session)
   - Groq LLM for routing and response generation
   - Clean class interface: SchemeIngester + SchemeSahayak
 
-Data source: gov_myscheme.csv in Unity Catalog Volume
-  /Volumes/workspace/default/raw_files/gov_myscheme.csv
+Data source: data/gov_myscheme.csv or data/gov_schemes_kaggle.csv
 
 Actual CSV columns (from dataset):
   scheme_name, slug, details, benefits, eligibility,
@@ -52,11 +51,9 @@ VOLUME           = "raw_files"
 FILE_NAME        = "gov_myscheme.csv"
 VOLUME_PATH      = f"/Volumes/{CATALOG}/{SCHEMA}/{VOLUME}/{FILE_NAME}"
 
-SCHEMES_TABLE    = f"{CATALOG}.{SCHEMA}.gov_schemes"
-CATEGORIES_TABLE = f"{CATALOG}.{SCHEMA}.gov_schemes_categories"
-
 DEFAULT_EMBED_MODEL = "BAAI/bge-small-en-v1.5"
 DEFAULT_GROQ_MODEL  = "llama-3.3-70b-versatile"
+EMBED_LOCAL_ONLY = os.environ.get("SCHEME_EMBED_LOCAL_ONLY", "").lower() in {"1", "true", "yes"}
 
 MIN_TEXT_LEN = 50    # Drop rows whose embed_text is shorter than this
 MAX_EMBED_LEN = 2000  # Truncate before encoding (model token limit)
@@ -202,7 +199,7 @@ def _infer_category(name: str, details: str, csv_category: str) -> str:
 
 
 # ============================================================================
-# SchemeIngester — run ONCE to build Delta tables
+# SchemeIngester — run ONCE to build Parquet files
 # ============================================================================
 
 class SchemeIngester:
@@ -395,7 +392,10 @@ class SchemeSahayak:
             ) from e
 
         print(f"⏳ Loading embedding model: {self._embed_model_name}…")
-        self._embedder = SentenceTransformer(self._embed_model_name)
+        self._embedder = SentenceTransformer(
+            self._embed_model_name,
+            local_files_only=EMBED_LOCAL_ONLY,
+        )
 
         # --- Scheme-level index ---
         print(f"⏳ Embedding {len(self.df_schemes)} schemes…")

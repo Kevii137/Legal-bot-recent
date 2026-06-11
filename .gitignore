@@ -1,18 +1,15 @@
-# Exclude the oversized CSVs
-raw_data/
-*.csv
-
-# Exclude the broken notebooks/scripts
-data_ingestion_script/
-*.ipynb
-
 # Standard Python cleanup
 __pycache__/
 *.pyc
 
-# Environment / secrets — never commit these
+# Environment / secrets
 .env
 .env.local
 *.env
 
+# Windows metadata
 *:Zone.Identifier
+
+# Virtual environments
+venv/
+.venv/

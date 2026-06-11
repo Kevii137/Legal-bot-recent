@@ -12,3 +12,4 @@ faiss-cpu          # for case retriever
 sentence-transformers  # for embeddings
 requests           # for Sarvam
 python-multipart
+pandas
